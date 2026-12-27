@@ -14,7 +14,7 @@ void drawScreen(Feed feed, bool wifiOk) {
 #endif
   if (cfg.view == 1 && !terrainReady()) {                                   // no skyline for this location + facing yet: make it (needs Wi-Fi + SD)
     static uint32_t lastTry = 0;
-    if (wifiOk && (!lastTry || millis() - lastTry > 30UL * 60UL * 1000UL)) { lastTry = millis(); terrainGenerate(); winRetry(); }
+    if (wifiOk && (!lastTry || millis() - lastTry > 30UL * 60UL * 1000UL)) { lastTry = millis(); if (!terrainFetch()) terrainGenerate(); winRetry(); }
   }
 #ifdef FF_GREY
   if (!bw) {                                                                   // grey views flash the whole screen, so they redraw only every 2 min (radar, window) or 4 min (engines); planes are still fetched every minute so a message card never waits long. BOOT forces a draw and restarts the wait.
@@ -26,7 +26,7 @@ void drawScreen(Feed feed, bool wifiOk) {
 #endif
   bool full = (partials++ % FULL_REFRESH_EVERY) == 0;
   String clk = clockStr();
-  if (cfg.view == 1) { winLoad(); if (!winReady()) { drawMessage("Window view needs its terrain file", "Copy /window/terrain.bin to the SD card"); return; } }
+  if (cfg.view == 1) { winLoad(); if (!winReady()) { drawMessage("Window view needs its terrain file", terrainWhy()[0] ? terrainWhy() : "Copy /window/terrain.bin to the SD card"); return; } }
   pageBegin(bw, full);
   do { epd.fillScreen(PAPER); if (cfg.view == 1) drawWindow(feed, wifiOk, clk.c_str()); else if (cfg.view == 2) drawEngines(clk.c_str()); else { drawRadar(feed, wifiOk, clk.c_str()); drawList(clk.c_str()); }
 #ifdef FF_DIAG   // build with -DFF_DIAG to print a status line (SD / download / feed / plane count) in the corner

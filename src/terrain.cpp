@@ -20,6 +20,10 @@ static const int W = 800, H = 480, EYE = 290, TOP = 34, YB = 426, Z = 10;
 static const float UP_MAX = 35.0f, DN_MAX = 14.0f, FOV = 110.0f, R_EARTH = 6371000.0f, MAX_M = 60000.0f, STEP = 1.02f, EYE_AGL = 6.0f;
 static const char* TERRAIN = "/window/terrain.bin"; static const char* GEN = "/window/gen.txt"; static const char* DEM = "/window/dem.bin"; static const char* TMP = "/window/t.png";
 
+char g_terrainWhyG[44];   // why the on-frame build failed (read by terrainWhy() in terrain_fetch.cpp)
+#define whyG g_terrainWhyG
+static int lastTileCode = 0;
+
 static String genKey() { char b[48]; snprintf(b, sizeof b, "%.3f,%.3f,%u", cfg.lat, cfg.lon, (unsigned)cfg.headingWin); return b; }
 bool terrainReady() {
   if (!SD.exists(TERRAIN)) return false;
@@ -43,10 +47,10 @@ static int pDraw(PNGDRAW* d) {
 }
 static bool fetchTile(int tx, int ty) {
   String url = String("https://s3.amazonaws.com/elevation-tiles-prod/terrarium/") + Z + "/" + tx + "/" + ty + ".png";
-  SD.remove(TMP); File f = SD.open(TMP, FILE_WRITE); if (!f) return false;
+  SD.remove(TMP); File f = SD.open(TMP, FILE_WRITE); if (!f) { lastTileCode = -2; return false; }
   { WiFiClientSecure c; SET_CA(c); HTTPClient h; h.setTimeout(20000); h.setUserAgent("FlightFrame/" FW_VERSION);
     if (!h.begin(c, url)) { f.close(); return false; }
-    int code = h.GET(); bool ok = false;
+    int code = h.GET(); bool ok = false; lastTileCode = code;
     if (code == 200) ok = h.writeToStream(&f) > 0;
     h.end(); f.close(); Serial.printf("terrain: tile %d/%d http %d\n", tx, ty, code);
     if (!ok) return false; }
@@ -96,7 +100,7 @@ static void label(GFXcanvas1& cv, const GFXfont* f, int cx, int base, const Stri
 }
 
 bool terrainGenerate() {
-  Serial.println("terrain: start");
+  Serial.println("terrain: start"); whyG[0] = 0;
   SD.mkdir("/window");
   // 1. which tiles: bounding box of the view fan
   float cl = cosf(cfg.lat * DEG_TO_RAD), lamin = cfg.lat, lamax = cfg.lat, lomin = cfg.lon, lomax = cfg.lon;
@@ -104,9 +108,9 @@ bool terrainGenerate() {
     lamin = fminf(lamin, la); lamax = fmaxf(lamax, la); lomin = fminf(lomin, lo); lomax = fmaxf(lomax, lo); }
   float xa, ya, xb, yb; world(lamax, lomin, xa, ya); world(lamin, lomax, xb, yb);
   tx0 = (int)(xa / 256); ty0 = (int)(ya / 256); nx = (int)(xb / 256) - tx0 + 1; ny = (int)(yb / 256) - ty0 + 1;
-  if (nx * ny > 40) { Serial.println("terrain: too many tiles"); return false; }
+  if (nx * ny > 40) { Serial.println("terrain: too many tiles"); snprintf(whyG, sizeof whyG, "too many map tiles (%d)", nx * ny); return false; }
   // 2. download + decode
-  SD.remove(DEM); demOut = SD.open(DEM, FILE_WRITE); if (!demOut) return false;
+  SD.remove(DEM); demOut = SD.open(DEM, FILE_WRITE); if (!demOut) { snprintf(whyG, sizeof whyG, "cannot write to the SD card"); return false; }
   int n = 0, total = nx * ny, fails = 0;
   for (int ty = 0; ty < ny; ty++) for (int tx = 0; tx < nx; tx++) {
     char m[40]; snprintf(m, sizeof m, "Downloading terrain %d of %d", ++n, total);
@@ -114,13 +118,13 @@ bool terrainGenerate() {
     size_t before = demOut.position();
     if (!fetchTile(tx0 + tx, ty0 + ty)) { fails++; demOut.seek(before); }       // missing tile: flat sea-level instead
     size_t want = before + 131072UL; if (demOut.position() < want) { uint8_t z[512] = {0}; while (demOut.position() < want) demOut.write(z, 512); }
-    if (fails > 3) { demOut.close(); SD.remove(DEM); return false; }
+    if (fails > 3) { demOut.close(); SD.remove(DEM); snprintf(whyG, sizeof whyG, "map tiles failed (%d, code %d)", fails, lastTileCode); return false; }
   }
   demOut.close(); SD.remove(TMP);
   // 3. ray-march + shade
-  demIn = SD.open(DEM); if (!demIn) return false; cdat = (uint8_t*)malloc(NL * 64); if (!cdat) { demIn.close(); return false; } for (int i = 0; i < NL; i++) ctag[i] = -1;
+  demIn = SD.open(DEM); if (!demIn) { snprintf(whyG, sizeof whyG, "cannot read the SD card"); return false; } cdat = (uint8_t*)malloc(NL * 64); if (!cdat) { demIn.close(); snprintf(whyG, sizeof whyG, "out of memory"); return false; } for (int i = 0; i < NL; i++) ctag[i] = -1;
   GFXcanvas1* cv = new GFXcanvas1(W, H); Col* cols = new Col[2];
-  if (!cv || !cv->getBuffer() || !cols) { demIn.close(); delete cv; delete[] cols; return false; }
+  if (!cv || !cv->getBuffer() || !cols) { demIn.close(); delete cv; delete[] cols; snprintf(whyG, sizeof whyG, "out of memory"); return false; }
   cv->fillScreen(0);
   int steps = (int)(logf(MAX_M / 120.0f) / logf(STEP)); float* dist = new float[steps]; float dd = 120.0f; for (int i = 0; i < steps; i++, dd *= STEP) dist[i] = dd;
   float ground = elev(cfg.lat, cfg.lon), h0 = ground + EYE_AGL; Serial.printf("terrain: %dx%d tiles, ground %.0f m\n", nx, ny, ground);
@@ -160,7 +164,7 @@ bool terrainGenerate() {
   }
   // 5. write terrain.bin (header: FFWT, v2, fov*10, heading, eye height above sea, 0 peaks; then 800x480 at 2 bits per pixel: 0 paper, 1 light grey, 2 dark grey, 3 ink)
   //    The ink drawing is softened as it is written: ink stays black, and paper next to ink gets a light or dark grey fringe, which takes the jaggies out of lines, ridges and the small labels.
-  SD.remove("/window/terrain.tmp"); File o = SD.open("/window/terrain.tmp", FILE_WRITE); if (!o) { delete cv; return false; }
+  SD.remove("/window/terrain.tmp"); File o = SD.open("/window/terrain.tmp", FILE_WRITE); if (!o) { delete cv; snprintf(whyG, sizeof whyG, "cannot write to the SD card"); return false; }
   uint8_t hd[12] = {'F', 'F', 'W', 'T', 2, (uint8_t)(1100 & 255), (uint8_t)(1100 >> 8), (uint8_t)(cfg.headingWin & 255), (uint8_t)(cfg.headingWin >> 8), (uint8_t)((int)lroundf(h0) & 255), (uint8_t)(((int)lroundf(h0) >> 8) & 255), 0};
   bool ok = o.write(hd, 12) == 12;
   { const uint8_t* b = cv->getBuffer(); uint8_t strip[8 * 200];
@@ -175,8 +179,9 @@ bool terrainGenerate() {
           strip[r * 200 + (x >> 2)] = v; } }
       ok = o.write(strip, sizeof strip) == sizeof strip; } }
   o.close(); delete cv;
-  if (!ok) { SD.remove("/window/terrain.tmp"); return false; }
+  if (!ok) { SD.remove("/window/terrain.tmp"); snprintf(whyG, sizeof whyG, "cannot write to the SD card"); return false; }
   SD.remove(TERRAIN); SD.rename("/window/terrain.tmp", TERRAIN);
   File g = SD.open(GEN, FILE_WRITE); if (g) { g.print(genKey()); g.close(); }
   Serial.println("terrain: done"); return true;
 }
+
